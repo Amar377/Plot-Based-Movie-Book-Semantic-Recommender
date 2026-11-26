@@ -1,7 +1,10 @@
-"""Streamlit interface for the plot based movie and book recommender."""
+"""Cinematic Streamlit interface for the plot based recommendation engine."""
 
+import ast
 import html
+import os
 from pathlib import Path
+from textwrap import dedent
 
 import pandas as pd
 import streamlit as st
@@ -9,189 +12,419 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parent
 
+CUSTOM_CSS = r"""
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap');
+
+:root {
+  --page: #f4f1e9;
+  --paper: #fffdf8;
+  --ink: #202923;
+  --muted: #707a71;
+  --line: #e4e0d5;
+  --forest: #17332d;
+  --forest-light: #24473f;
+  --orange: #e47755;
+  --sage: #dbe5d3;
+}
+
+.stApp { background: var(--page); color: var(--ink); font-family: 'DM Sans', sans-serif; }
+[data-testid="stHeader"] { background: transparent; }
+[data-testid="stMainBlockContainer"] { max-width: 1240px; padding: 1.2rem 2rem 3.5rem; }
+[data-testid="stDecoration"] { display: none; }
+
+.brandbar { display:flex; align-items:center; justify-content:space-between; padding:.35rem 0 1rem; margin-bottom:1.65rem; border-bottom:1px solid var(--line); }
+.brand { display:flex; align-items:center; gap:.62rem; color:var(--forest); font:700 .9rem 'DM Sans',sans-serif; letter-spacing:.08em; }
+.brand-mark { display:grid; place-items:center; width:31px; height:31px; border-radius:10px; background:var(--forest); color:#fffdf8; font:700 .8rem 'DM Sans',sans-serif; }
+.brand-right { color:#7a8078; font-size:.62rem; font-weight:600; letter-spacing:.13em; text-transform:uppercase; }
+.brand-live { color:var(--orange); padding-right:.5rem; }
+
+.hero { position:relative; overflow:hidden; padding:2.5rem 3rem 2rem; border-radius:25px; background:radial-gradient(ellipse at 83% 22%,rgba(111,146,116,.24),transparent 32%),linear-gradient(118deg,#17332d 0%,#1d3d35 64%,#29473c 100%); box-shadow:0 22px 50px rgba(30,53,42,.12); }
+.hero:before { content:''; position:absolute; width:340px; height:280px; right:3%; top:-58%; border-radius:50%; background:rgba(213,228,193,.055); filter:blur(5px); }
+.hero-layout { position:relative; z-index:1; display:grid; grid-template-columns:minmax(0,1.08fr) minmax(300px,.92fr); align-items:center; gap:1.5rem; }
+.hero-copy-column { position:relative; z-index:2; padding:1rem 0; }
+.eyebrow { display:flex; align-items:center; gap:.55rem; color:#d0dfa1; font-size:.65rem; font-weight:700; letter-spacing:.15em; text-transform:uppercase; }
+.eyebrow:before { content:''; width:20px; height:1px; background:#d0dfa1; }
+.hero h1 { max-width:680px; margin:1rem 0 .9rem; color:#fffdf5; font:600 clamp(2.8rem,5.7vw,5rem)/1.02 'Playfair Display',Georgia,serif; letter-spacing:-.045em; }
+.hero h1 em { color:#eaa27e; font-style:normal; }
+.hero-copy { max-width:520px; color:rgba(255,253,245,.75); font-size:.95rem; line-height:1.75; }
+.hero-foot { display:flex; align-items:center; gap:.75rem; margin-top:1.65rem; color:rgba(255,253,245,.55); font-size:.58rem; font-weight:600; letter-spacing:.12em; text-transform:uppercase; }
+.hero-foot b { color:#d0dfa1; }
+.hero-foot i { width:4px; height:4px; border-radius:50%; background:#eaa27e; }
+
+/* A quiet, contained 3D still life: one book and one cinema frame. */
+.hero-scene { position:relative; height:300px; perspective:1000px; transform-style:preserve-3d; }
+.hero-scene:after { content:''; position:absolute; z-index:0; left:10%; right:3%; bottom:10%; height:38px; border-radius:50%; background:rgba(4,17,13,.35); filter:blur(18px); }
+.hero-book { position:absolute; z-index:3; width:142px; height:194px; top:15%; right:35%; transform-style:preserve-3d; transform:rotateY(-25deg) rotateX(5deg) rotateZ(-5deg); filter:drop-shadow(15px 20px 13px rgba(0,0,0,.34)); animation:book-drift 7s ease-in-out infinite; }
+.hero-book-cover { position:absolute; inset:0 13px 0 0; display:flex; flex-direction:column; justify-content:space-between; padding:1.15rem .9rem; overflow:hidden; border:1px solid rgba(255,255,255,.28); border-radius:3px 7px 7px 3px; background:radial-gradient(circle at 70% 25%,rgba(246,201,143,.55),transparent 24%),linear-gradient(145deg,#df9471,#bd684f 56%,#864b49); transform:translateZ(8px); box-shadow:inset 5px 0 9px rgba(75,31,28,.25),inset -1px 0 rgba(255,255,255,.35); }
+.hero-book-cover:before { content:''; position:absolute; inset:10px; border:1px solid rgba(255,241,214,.48); }
+.hero-book-cover span { position:relative; z-index:1; margin-top:1.1rem; color:#fff3dd; font:700 1.25rem/.97 'Playfair Display',Georgia,serif; letter-spacing:.04em; text-shadow:0 2px 10px rgba(70,30,22,.3); }
+.hero-book-cover small { position:relative; z-index:1; color:#ffead0; font-size:.43rem; font-weight:600; letter-spacing:.12em; }
+.hero-book-spine { position:absolute; left:-12px; top:0; width:14px; height:100%; border-radius:3px 0 0 3px; background:linear-gradient(90deg,#884a43,#d07e60); transform:rotateY(-90deg); transform-origin:right; }
+.hero-book-pages { position:absolute; top:5px; right:0; width:15px; height:calc(100% - 10px); background:repeating-linear-gradient(0deg,#f0e5d0 0 2px,#c9b99d 3px 4px); transform:rotateY(90deg) translateZ(6px); transform-origin:left; }
+.hero-film { position:absolute; z-index:2; width:166px; height:120px; top:29%; right:4%; padding:.72rem; border:1px solid rgba(255,255,255,.32); border-radius:9px; background:linear-gradient(145deg,#e8c88e,#c38d58 54%,#815c4a); box-shadow:0 17px 28px rgba(4,17,13,.3); transform-style:preserve-3d; transform:rotateY(-20deg) rotateX(7deg) rotateZ(7deg); animation:film-drift 8s ease-in-out infinite; }
+.hero-film-screen { display:flex; align-items:end; height:81px; padding:.55rem; border:1px solid rgba(255,255,255,.46); background:radial-gradient(ellipse at 72% 32%,rgba(247,224,169,.9),transparent 16%),linear-gradient(153deg,transparent 39%,rgba(27,46,40,.75) 39.5% 57%,transparent 57.5%),linear-gradient(35deg,#263e3a,#6e8776 52%,#d6a26e); transform:translateZ(4px); }
+.hero-film-screen span { color:#fff6df; font-size:.42rem; font-weight:700; letter-spacing:.1em; text-shadow:0 1px 5px #333; }
+.hero-film-perfs { display:flex; justify-content:space-between; padding-top:.38rem; }
+.hero-film-perfs i { width:9px; height:5px; border-radius:2px; background:rgba(47,45,38,.68); }
+@keyframes book-drift { 0%,100%{transform:translateY(0) rotateY(-25deg) rotateX(5deg) rotateZ(-5deg)} 50%{transform:translateY(-7px) rotateY(-21deg) rotateX(7deg) rotateZ(-3deg)} }
+@keyframes film-drift { 0%,100%{transform:translateY(0) rotateY(-20deg) rotateX(7deg) rotateZ(7deg)} 50%{transform:translateY(6px) rotateY(-24deg) rotateX(9deg) rotateZ(5deg)} }
+
+.section-head { display:flex; align-items:end; justify-content:space-between; margin:2rem 0 .8rem; }
+.section-kicker { color:#8a6b4f; font-size:.62rem; font-weight:700; letter-spacing:.14em; text-transform:uppercase; }
+.section-head h2 { margin:.28rem 0 0; color:var(--ink); font:600 1.35rem 'Playfair Display',Georgia,serif; letter-spacing:-.025em; }
+.section-aside { color:#8b8e86; font-size:.6rem; font-weight:600; letter-spacing:.1em; text-transform:uppercase; }
+div[data-testid="stSegmentedControl"] { margin:.6rem 0 .75rem; }
+div[data-testid="stSegmentedControl"] button { border-radius:9px !important; }
+.stForm,[data-testid="stForm"] { padding:1.25rem 1.4rem 1.1rem; border:1px solid var(--line); border-radius:18px; background:var(--paper); box-shadow:0 10px 28px rgba(44,48,37,.045); }
+[data-testid="stForm"] label,[data-testid="stForm"] [data-testid="stWidgetLabel"] p { color:#525e54 !important; font-size:.72rem !important; font-weight:700 !important; letter-spacing:.06em; }
+[data-testid="stTextArea"] textarea,[data-testid="stSelectbox"] div[data-baseweb="select"]>div { border-color:#e1ddd2 !important; border-radius:10px !important; background:#fbfaf5 !important; color:var(--ink) !important; }
+[data-testid="stTextArea"] textarea { font-size:.91rem; line-height:1.65; }
+[data-testid="stTextArea"] textarea::placeholder { color:#96998f; }
+[data-testid="stSlider"] [data-testid="stTickBar"] { display:none; }
+[data-testid="stSlider"] [role="slider"] { background:var(--forest) !important; }
+div[data-testid="stFormSubmitButton"] button { min-height:2.9rem; border:1px solid var(--forest) !important; border-radius:10px !important; background:var(--forest) !important; color:#fffdf8 !important; font-weight:700 !important; transition:background .2s ease,transform .2s ease; }
+div[data-testid="stFormSubmitButton"] button:hover { transform:translateY(-1px); background:#295147 !important; }
+.helper-line { margin:.45rem 0 0; color:#7b8178; font-size:.71rem; }
+
+.prompt-card { min-height:105px; padding:1rem 1.05rem; border:1px solid var(--line); border-radius:14px; background:var(--paper); color:#39443d; font-size:.83rem; line-height:1.55; box-shadow:0 6px 18px rgba(44,48,37,.025); }
+.prompt-label { display:block; margin-bottom:.52rem; color:#a17459; font-size:.59rem; font-weight:700; letter-spacing:.12em; }
+div.stButton>button[kind="secondary"] { min-height:45px; border:1px solid #d9d5ca; border-radius:10px; background:transparent; color:#46534a; font-size:.73rem; font-weight:600; }
+div.stButton>button[kind="secondary"]:hover { border-color:var(--forest); color:var(--forest); }
+
+.results-banner { display:flex; justify-content:space-between; align-items:center; gap:1rem; margin:2.3rem 0 1rem; padding:1.05rem 1.25rem; border:1px solid var(--line); border-radius:14px; background:var(--paper); }
+.results-banner h2 { margin:.18rem 0 0; color:var(--ink); font:600 1.3rem 'Playfair Display',Georgia,serif; }
+.query-chip { display:inline-block; max-width:410px; overflow:hidden; padding:.52rem .75rem; border:1px solid #e6e0d2; border-radius:9px; color:#697267; font-size:.69rem; text-overflow:ellipsis; white-space:nowrap; }
+.story-card { overflow:hidden; height:100%; margin:.35rem 0 1rem; border:1px solid var(--line); border-radius:16px; background:var(--paper); box-shadow:0 9px 25px rgba(44,48,37,.055); transition:transform .2s,border-color .2s,box-shadow .2s; perspective:900px; }
+.story-card:hover { transform:translateY(-3px); border-color:#c9cdbd; box-shadow:0 14px 32px rgba(44,48,37,.1); }
+.poster { position:relative; height:158px; overflow:hidden; padding:1rem 1.1rem; perspective:700px; transform-style:preserve-3d; }
+.poster-1 { background:linear-gradient(120deg,#cad4bf,#aab895 56%,#d6b38d); }
+.poster-2 { background:linear-gradient(120deg,#c3cdd0,#889da0 56%,#d8b39d); }
+.poster-3 { background:linear-gradient(120deg,#dec9b1,#c38e79 56%,#867b6b); }
+.poster-4 { background:linear-gradient(120deg,#bfcfc2,#8da998 56%,#d8c48e); }
+.poster-5 { background:linear-gradient(120deg,#d3c8d5,#a896ad 56%,#d9b291); }
+.poster:before { content:''; position:absolute; width:180px; height:150px; right:4%; top:-28%; border-radius:50%; background:rgba(255,255,255,.14); filter:blur(20px); }
+.poster-topline,.poster-caption { position:relative; z-index:1; display:flex; align-items:center; justify-content:space-between; color:rgba(34,47,39,.68); font-size:.53rem; font-weight:700; letter-spacing:.11em; }
+.poster-caption { position:absolute; left:1.1rem; bottom:.9rem; right:auto; max-width:32%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:.5rem; }
+.poster-caption i { width:18px; height:1px; background:rgba(34,47,39,.62); }
+.media-book { position:absolute; z-index:2; right:19%; bottom:1rem; width:61px; height:89px; transform-style:preserve-3d; transform:translateZ(34px) rotateY(-23deg) rotateX(4deg) rotateZ(-5deg); filter:drop-shadow(8px 9px 6px rgba(39,42,33,.24)); transition:transform .35s ease; }
+.story-card:hover .media-book { transform:translateZ(43px) rotateY(-14deg) rotateX(3deg) rotateZ(-3deg) translateY(-3px); }
+.media-book-cover { position:absolute; inset:0 7px 0 0; display:flex; flex-direction:column; align-items:center; justify-content:center; border:1px solid rgba(255,255,255,.5); border-radius:2px 4px 4px 2px; background:linear-gradient(145deg,#d89a74,#a95348 58%,#763f46); box-shadow:inset 4px 0 5px rgba(70,31,28,.24); }
+.media-book-cover span { color:#fff0d7; font:700 2.5rem/.9 'Playfair Display',Georgia,serif; }
+.media-book-cover small { margin-top:.45rem; color:#fae3c7; font-size:.32rem; font-weight:700; letter-spacing:.1em; }
+.media-book-pages { position:absolute; top:4px; right:0; width:8px; height:calc(100% - 8px); background:repeating-linear-gradient(0deg,#f2e7d5 0 2px,#c7b89f 3px 4px); transform:rotateY(90deg) translateZ(3px); transform-origin:left; }
+.media-clapper { position:absolute; z-index:2; right:12%; bottom:1rem; width:82px; height:59px; transform-style:preserve-3d; transform:translateZ(34px) rotateY(-20deg) rotateX(6deg) rotateZ(5deg); filter:drop-shadow(8px 9px 6px rgba(39,42,33,.22)); transition:transform .35s ease; }
+.story-card:hover .media-clapper { transform:translateZ(44px) rotateY(-13deg) rotateX(4deg) rotateZ(2deg) translateY(-3px); }
+.clapper-body { position:absolute; right:0; bottom:0; width:75px; height:48px; padding:5px; border:1px solid rgba(255,255,255,.6); border-radius:3px; background:linear-gradient(145deg,#345348,#172d2b); transform:translateZ(5px); }
+.clapper-screen { height:24px; border:1px solid rgba(255,255,255,.25); background:linear-gradient(140deg,#dfad77,#8da18b 52%,#354e48); }
+.clapper-holes { display:flex; justify-content:space-between; margin-top:5px; }
+.clapper-holes i { width:11px; height:7px; border-radius:2px; background:#e6dfcf; }
+.clapper-top { position:absolute; z-index:2; top:0; left:1px; width:78px; height:13px; border:1px solid rgba(255,255,255,.55); border-radius:3px; background:repeating-linear-gradient(120deg,#e8e1d0 0 9px,#40544c 9px 18px); transform:translateY(-5px) rotateZ(-12deg) rotateX(9deg); transform-origin:left bottom; }
+.story-info { padding:1rem 1.15rem 1.05rem; }
+.story-meta { display:flex; justify-content:space-between; align-items:center; color:#858980; font-size:.58rem; font-weight:700; letter-spacing:.1em; }
+.match-pill { padding:.32rem .55rem; border-radius:99px; background:#e9efe2; color:#365745; letter-spacing:0; }
+.story-info h3 { min-height:2.7rem; margin:.65rem 0 .25rem; color:#26342c; font:600 1.22rem/1.2 'Playfair Display',Georgia,serif; }
+.facts { min-height:1.1rem; color:#788076; font-size:.69rem; }
+.facts span { color:#b3ad9e; }
+.plot-copy { min-height:4.8rem; margin:.8rem 0 .7rem; color:#657067; font-size:.76rem; line-height:1.65; }
+.genre-row { display:flex; flex-wrap:wrap; gap:.35rem; min-height:1.5rem; }
+.genre-chip { padding:.28rem .48rem; border:1px solid #e7e3d8; border-radius:99px; color:#667267; font-size:.58rem; }
+.match-meter { height:2px; margin-top:.9rem; overflow:hidden; background:#e7e5dc; }
+.match-meter span { display:block; height:100%; background:#738b68; }
+.match-note { display:flex; justify-content:space-between; margin-top:.4rem; color:#96988f; font-size:.51rem; font-weight:600; letter-spacing:.08em; }
+.match-note b { color:#697764; font-weight:700; }
+.empty-state { padding:2rem; border:1px solid var(--line); border-radius:15px; color:#697267; background:var(--paper); text-align:center; }
+.footer { display:flex; justify-content:space-between; margin-top:3rem; padding-top:.9rem; border-top:1px solid var(--line); color:#85887e; font-size:.55rem; font-weight:600; letter-spacing:.1em; text-transform:uppercase; }
+[data-testid="stAlert"] { border-radius:12px; }
+
+@media(max-width:900px) {
+  [data-testid="stMainBlockContainer"] { padding-left:1.25rem; padding-right:1.25rem; }
+  .hero-layout { grid-template-columns:1fr; gap:.2rem; }
+  .hero-copy-column { padding:.5rem 0 0; }
+  .hero-scene { height:220px; margin:0 auto; width:min(100%,470px); }
+  .hero-book { right:42%; top:4%; animation:none; transform:scale(.82) rotateY(-25deg) rotateX(5deg) rotateZ(-5deg); }
+  .hero-film { right:13%; top:17%; animation:none; transform:scale(.85) rotateY(-20deg) rotateX(7deg) rotateZ(7deg); }
+}
+@media(max-width:620px) {
+  [data-testid="stMainBlockContainer"] { padding:1rem .9rem 2.5rem; }
+  .brand-right { font-size:.49rem; letter-spacing:.07em; }
+  .hero { padding:1.7rem 1.35rem 1rem; border-radius:19px; }
+  .hero h1 { font-size:2.75rem; }
+  .hero-copy { font-size:.86rem; }
+  .hero-foot { gap:.45rem; font-size:.48rem; }
+  .hero-scene { height:195px; }
+  .hero-book { right:44%; transform:scale(.72) rotateY(-25deg) rotateX(5deg) rotateZ(-5deg); }
+  .hero-film { right:7%; transform:scale(.73) rotateY(-20deg) rotateX(7deg) rotateZ(7deg); }
+  .section-head { align-items:flex-start; }
+  .section-aside { display:none; }
+  .results-banner { align-items:flex-start; flex-direction:column; }
+  .story-info h3,.plot-copy { min-height:0; }
+  .footer { gap:1rem; flex-direction:column; }
+}
+@media(prefers-reduced-motion:reduce) {
+  *,*::before,*::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; scroll-behavior:auto !important; transition-duration:.01ms !important; }
+}
+"""
 
 st.set_page_config(
-    page_title="PlotFinder | Story recommendations",
-    page_icon="🎬",
+    page_title="PlotFinder — Find your next story",
+    page_icon="P",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
 
-@st.cache_resource(show_spinner="Loading the recommendation engine…")
+@st.cache_resource(show_spinner="Warming up the story engine…")
 def load_engine():
-    # The recommender uses project-relative paths, so run from the project root.
-    import os
-
+    """Load the existing recommender and its local model artifacts once."""
     os.chdir(ROOT)
     from src import recommender
 
     return recommender
 
 
-def genres_for(dataset: pd.DataFrame) -> list[str]:
-    """Build the UI filter options from the existing dataset metadata."""
-    from src.recommender import parse_genres
+@st.cache_data
+def load_genres(kind: str) -> list[str]:
+    """Read genre labels without loading the embedding model on page open."""
+    filename = "cleaned_movies.csv" if kind == "Films" else "cleaned_books.csv"
+    frame = pd.read_csv(ROOT / "datasets" / filename, usecols=["genres"])
+    found: set[str] = set()
+    for value in frame["genres"].dropna():
+        try:
+            parsed = ast.literal_eval(value) if isinstance(value, str) else value
+        except (ValueError, SyntaxError):
+            parsed = [value]
+        if isinstance(parsed, (list, tuple, set)):
+            found.update(str(item).strip() for item in parsed if str(item).strip())
+        elif parsed:
+            found.add(str(parsed).strip())
+    return sorted(found, key=str.casefold)
 
-    values: set[str] = set()
-    if "genres" in dataset.columns:
-        for value in dataset["genres"].dropna():
-            values.update(parse_genres(value))
-    return sorted(values)
 
-
-def display_value(value) -> str:
-    if pd.isna(value):
-        return ""
+def safe_text(value, fallback: str = "") -> str:
+    """Convert a pandas cell into displayable text without leaking HTML."""
+    if value is None:
+        return fallback
     if isinstance(value, (list, tuple)):
-        return ", ".join(str(part) for part in value)
-    return str(value).strip()
+        return ", ".join(str(item).strip() for item in value if str(item).strip())
+    try:
+        if pd.isna(value):
+            return fallback
+    except (TypeError, ValueError):
+        pass
+    return str(value).strip() or fallback
+
+
+def list_value(value) -> list[str]:
+    text = safe_text(value)
+    if not text:
+        return []
+    try:
+        parsed = ast.literal_eval(text)
+        if isinstance(parsed, (list, tuple, set)):
+            return [str(item).strip() for item in parsed if str(item).strip()]
+    except (ValueError, SyntaxError):
+        pass
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def set_prompt(prompt: str) -> None:
+    st.session_state["story_query"] = prompt
 
 
 def render_result(row: pd.Series, position: int, kind: str) -> None:
-    title = html.escape(display_value(row.get("title")) or "Untitled")
-    description = html.escape(display_value(row.get("description")) or "No plot description available.")
-    genre_text = display_value(row.get("genres"))
-    if genre_text.startswith("["):
-        # CSV list columns are often represented as strings by pandas.
-        try:
-            import ast
-
-            parsed = ast.literal_eval(genre_text)
-            if isinstance(parsed, list):
-                genre_text = ", ".join(map(str, parsed))
-        except (ValueError, SyntaxError):
-            pass
-    genre_text = html.escape(genre_text)
-    year_key = "release_year" if kind == "movie" else "publication_year"
-    year = display_value(row.get(year_key))
+    title = html.escape(safe_text(row.get("title"), "Untitled story"))
+    description = safe_text(row.get("description"), "No plot description is available.")
+    description = html.escape(description[:310] + ("…" if len(description) > 310 else ""))
+    author = safe_text(row.get("author"))
+    if author.startswith("["):
+        author = ", ".join(list_value(author))
+    year_key = "release_year" if kind == "film" else "publication_year"
+    year = safe_text(row.get(year_key))
     if year.endswith(".0"):
         year = year[:-2]
-    rating = display_value(row.get("rating"))
-    author = display_value(row.get("author"))
+    rating = safe_text(row.get("rating"))
+    genres = list_value(row.get("genres"))
     score = row.get("similarity_score")
+    try:
+        score = max(0.0, min(1.0, float(score)))
+        match_label = f"{score:.0%} match"
+        match_width = f"{score:.0%}"
+    except (TypeError, ValueError):
+        match_label, match_width = "A close match", "70%"
 
-    facts = []
-    if year:
-        facts.append(f"{html.escape(year)}")
-    if rating:
-        facts.append(f"★ {html.escape(rating)}")
-    if kind == "book" and author:
-        facts.append(f"by {html.escape(author)}")
-    if genre_text:
-        facts.append(genre_text)
-    facts_html = "<span> · </span>".join(facts)
-    score_html = f'<span class="score">{float(score):.0%} match</span>' if pd.notna(score) else ""
+    meta = [part for part in (year, f"★ {rating}" if rating else "", author if kind == "book" else "") if part]
+    meta_html = "<span> · </span>".join(html.escape(part) for part in meta)
+    genre_html = "".join(f'<span class="genre-chip">{html.escape(genre)}</span>' for genre in genres[:3])
+    poster_genre = html.escape(genres[0] if genres else ("Novel" if kind == "book" else "Cinema"))
+    letter = html.escape((safe_text(row.get("title"), "P")[0]).upper())
+    poster_class = f"poster poster-{(position - 1) % 5 + 1}"
+    if kind == "book":
+        media_object = f"""
+          <div class="media-book" aria-hidden="true">
+            <div class="media-book-pages"></div>
+            <div class="media-book-cover"><span>{letter}</span><small>STORY / {position:02d}</small></div>
+          </div>
+        """
+    else:
+        media_object = """
+          <div class="media-clapper" aria-hidden="true">
+            <div class="clapper-top"><i></i><i></i><i></i><i></i></div>
+            <div class="clapper-body"><div class="clapper-screen"></div><div class="clapper-holes"><i></i><i></i><i></i></div></div>
+          </div>
+        """
 
-    st.markdown(
+    st.html(dedent(
         f"""
-        <article class="result-card">
-          <div class="result-top"><span class="result-number">{position:02d}</span>{score_html}</div>
-          <h3>{title}</h3>
-          <div class="facts">{facts_html}</div>
-          <p>{description}</p>
+        <article class="story-card">
+          <div class="{poster_class}">
+            <div class="poster-topline"><span>PF / {kind.upper()}</span><span>{position:02d}</span></div>
+            {media_object}
+            <div class="poster-caption"><span>{poster_genre}</span></div>
+          </div>
+          <div class="story-info">
+            <div class="story-meta"><span>{kind.upper()}</span><span class="match-pill">{match_label}</span></div>
+            <h3>{title}</h3>
+            <div class="facts">{meta_html or 'A story worth discovering'}</div>
+            <p class="plot-copy">{description}</p>
+            <div class="genre-row">{genre_html}</div>
+            <div class="match-meter"><span style="width:{match_width}"></span></div>
+            <div class="match-note">PLOT SIMILARITY <b>{match_label.upper()}</b></div>
+          </div>
         </article>
         """,
-        unsafe_allow_html=True,
-    )
-
-
-st.markdown(
-    """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@600;700&display=swap');
-    :root { --ink:#17231e; --muted:#68766f; --paper:#f7f7f2; --green:#176b50; --line:#e4e8e1; }
-    .stApp { background:var(--paper); color:var(--ink); font-family:'DM Sans',sans-serif; }
-    [data-testid="stHeader"] { background:transparent; }
-    [data-testid="stSidebar"] { background:#eef2eb; border-right:1px solid var(--line); }
-    .hero { padding:2.2rem 0 1.5rem; }
-    .eyebrow { color:var(--green); font-size:.76rem; font-weight:700; letter-spacing:.16em; text-transform:uppercase; }
-    .hero h1 { font-family:'Playfair Display',serif; font-size:clamp(2.5rem,5vw,4.2rem); letter-spacing:-.04em; line-height:1.04; margin:.45rem 0 .8rem; }
-    .hero p { max-width:680px; color:var(--muted); font-size:1.08rem; line-height:1.7; }
-    .result-card { background:#fff; border:1px solid var(--line); border-radius:18px; padding:1.3rem 1.45rem; margin:0 0 1rem; box-shadow:0 5px 18px rgba(20,45,32,.035); }
-    .result-top { display:flex; align-items:center; justify-content:space-between; }
-    .result-number { color:#9aa69d; font-size:.78rem; font-weight:700; letter-spacing:.1em; }
-    .score { color:var(--green); background:#e8f4ed; border-radius:99px; padding:.35rem .7rem; font-size:.76rem; font-weight:700; }
-    .result-card h3 { font-family:'Playfair Display',serif; font-size:1.45rem; margin:.65rem 0 .25rem; color:var(--ink); }
-    .facts { color:var(--green); font-size:.82rem; font-weight:600; }
-    .result-card p { color:var(--muted); line-height:1.7; margin:.8rem 0 .1rem; }
-    div.stButton > button[kind="primary"] { background:var(--green); border-color:var(--green); border-radius:10px; font-weight:700; }
-    div.stButton > button[kind="primary"]:hover { background:#10563f; border-color:#10563f; }
-    [data-testid="stMetric"] { background:#fff; border:1px solid var(--line); border-radius:14px; padding:1rem; }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
-
-with st.sidebar:
-    st.markdown("### 🎞️ PlotFinder")
-    st.caption("A good story starts with a feeling.")
-    st.markdown("---")
-    content_type = st.radio("I’m looking for", ["Movies", "Books"], horizontal=True)
-    result_count = st.slider("Recommendations", min_value=3, max_value=10, value=5)
-    selected_genre = st.selectbox("Genre", ["Any genre"] + genres_for(
-        load_engine().movies if content_type == "Movies" else load_engine().books
     ))
-    st.markdown("---")
-    st.caption("Describe a plot, mood, setting, or the kind of story you want to experience.")
+
+
+st.markdown(f"<style>{CUSTOM_CSS}</style>", unsafe_allow_html=True)
 
 
 st.markdown(
     """
+    <div class="brandbar">
+      <div class="brand"><span class="brand-mark">P.</span> PLOTFINDER</div>
+      <div class="brand-right"><span class="brand-live">●</span> SEMANTIC STORY DISCOVERY &nbsp; / &nbsp; FILM + FICTION</div>
+    </div>
     <section class="hero">
-      <div class="eyebrow">Find your next story</div>
-      <h1>Tell us the plot.<br>We’ll find the feeling.</h1>
-      <p>Describe the story you’re in the mood for, and discover movies and books with a similar plot.</p>
+      <div class="hero-layout">
+        <div class="hero-copy-column">
+          <div class="eyebrow">The plot is only the beginning</div>
+          <h1>Find a story<br>that <em>feels like yours.</em></h1>
+          <div class="hero-copy">Describe a world, a what-if, or a feeling. We’ll search the plots of films and books to find your next somewhere else.</div>
+          <div class="hero-foot"><b>01 / DESCRIBE</b><i></i><span>02 / DISCOVER</span><i></i><span>03 / GET LOST</span></div>
+        </div>
+        <div class="hero-scene" aria-hidden="true">
+          <div class="hero-film"><div class="hero-film-screen"><span>NOW SHOWING / YOUR NEXT STORY</span></div><div class="hero-film-perfs"><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+          <div class="hero-book"><div class="hero-book-spine"></div><div class="hero-book-pages"></div><div class="hero-book-cover"><span>THE<br>LAST<br>LIBRARY</span><small>A PLOTFINDER EDITION</small></div></div>
+        </div>
+      </div>
     </section>
+    <div class="section-head">
+      <div><div class="section-kicker">Your next story starts here</div><h2>What are you in the mood for?</h2></div>
+      <div class="section-aside">01 &nbsp; — &nbsp; Tell us what you love</div>
+    </div>
     """,
     unsafe_allow_html=True,
 )
 
-with st.form("recommendation_form"):
+kind = st.segmented_control(
+    "Choose your story shelf",
+    options=["Films", "Books"],
+    default="Films",
+    key="content_kind",
+    label_visibility="collapsed",
+)
+kind = kind or "Films"
+
+with st.form("recommendation_form", border=False):
     query = st.text_area(
-        "What kind of story are you looking for?",
-        placeholder="A lonely astronaut discovers a signal from Earth, but the message is decades old…",
+        "Describe a plot, setting, or feeling",
+        placeholder="A stranded astronaut follows a voice through deep space, only to discover it knows her childhood…",
         height=115,
+        key="story_query",
         label_visibility="collapsed",
     )
-    submitted = st.form_submit_button("Find my story  →", type="primary", use_container_width=True)
+    filter_col, count_col, submit_col = st.columns([1.2, 1, 1.3], vertical_alignment="bottom")
+    with filter_col:
+        selected_genre = st.selectbox("GENRE", ["All genres"] + load_genres(kind))
+    with count_col:
+        result_count = st.slider("MATCHES", min_value=3, max_value=10, value=6)
+    with submit_col:
+        submitted = st.form_submit_button("Find my next story  →", type="primary", use_container_width=True)
 
+st.markdown('<div class="helper-line">The more you tell us, the closer the match. A mood, a setting, a twist — it all helps.</div>', unsafe_allow_html=True)
 
 if submitted:
     if not query.strip():
-        st.warning("Add a plot, mood, or story idea to get started.")
+        st.warning("Give us a plot or a feeling to search for.")
     else:
-        engine = load_engine()
-        is_movie = content_type == "Movies"
-        recommend = engine.recommend_movies if is_movie else engine.recommend_books
-        label = "movies" if is_movie else "books"
-        with st.spinner(f"Searching for {label} that fit your description…"):
-            try:
-                results = recommend(
-                    query,
-                    genre=None if selected_genre == "Any genre" else selected_genre,
+        try:
+            engine = load_engine()
+            is_film = kind == "Films"
+            recommend = engine.recommend_movies if is_film else engine.recommend_books
+            with st.spinner("Reading between the lines…"):
+                matches = recommend(
+                    query.strip(),
+                    genre=None if selected_genre == "All genres" else selected_genre,
                     top_k=result_count,
                 )
-            except Exception as exc:
-                st.error(f"The recommendation engine could not complete the search: {exc}")
-                st.stop()
+            st.session_state["plotfinder_results"] = matches
+            st.session_state["plotfinder_search"] = {
+                "query": query.strip(),
+                "kind": "film" if is_film else "book",
+                "count": len(matches),
+            }
+            st.session_state.pop("plotfinder_error", None)
+        except Exception as exc:
+            st.session_state["plotfinder_error"] = str(exc)
+            st.session_state.pop("plotfinder_results", None)
 
-        st.markdown("### Your story matches")
-        if results.empty:
-            st.info("No matches came back for that search. Try a broader description or another genre.")
-        else:
-            st.caption(f"{len(results)} {label} inspired by your description")
-            for position, (_, result) in enumerate(results.iterrows(), start=1):
-                render_result(result, position, "movie" if is_movie else "book")
+if st.session_state.get("plotfinder_error"):
+    st.error(f"The story search could not finish: {st.session_state['plotfinder_error']}")
+
+search_info = st.session_state.get("plotfinder_search")
+results = st.session_state.get("plotfinder_results")
+if search_info and results is not None:
+    st.markdown(
+        f"""
+        <div class="results-banner">
+          <div><div class="section-kicker">A few stories from your universe</div>
+          <h2>{search_info['count']} {html.escape(search_info['kind'])}{'s' if search_info['kind'] == 'film' else 's'} to explore</h2></div>
+          <div class="query-chip">“{html.escape(search_info['query'])}”</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    if results.empty:
+        st.markdown('<div class="empty-state">No close matches found in that genre. Try a broader description or another shelf.</div>', unsafe_allow_html=True)
+    else:
+        columns = st.columns(2, gap="large")
+        for position, (_, row) in enumerate(results.iterrows(), start=1):
+            with columns[(position - 1) % 2]:
+                render_result(row, position, search_info["kind"])
 else:
-    st.markdown("#### Need a prompt? Try one of these")
-    suggestions = [
-        "A clever heist with an unlikely team and a twist ending",
-        "A quiet coming of age story set in a seaside town",
-        "A dark fantasy about a kingdom where magic has a price",
+    st.markdown(
+        """
+        <div class="section-head" style="margin-top:2.3rem">
+          <div><div class="section-kicker">A little inspiration</div><h2>Start with a feeling</h2></div>
+          <div class="section-aside">Pick a prompt to make it yours</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    prompts = [
+        "A brilliant heist crew pulls off one last impossible job",
+        "A quiet coming-of-age story in a rain-soaked seaside town",
+        "An enchanted kingdom where every spell costs a memory",
     ]
-    cols = st.columns(3)
-    for col, suggestion in zip(cols, suggestions):
+    prompt_cols = st.columns(3, gap="medium")
+    for index, (col, prompt) in enumerate(zip(prompt_cols, prompts), start=1):
         with col:
-            st.markdown(f"<div class='result-card'><p style='margin:0'>{html.escape(suggestion)}</p></div>", unsafe_allow_html=True)
+            st.markdown(f'<div class="prompt-card"><span class="prompt-label">PROMPT 0{index}</span>{html.escape(prompt)}</div>', unsafe_allow_html=True)
+            st.button("Use this spark  ↗", key=f"prompt_{index}", use_container_width=True, on_click=set_prompt, args=(prompt,))
+
+st.markdown(
+    """
+    <div class="footer"><span>PLOTFINDER &nbsp; / &nbsp; STORY, BY SIMILARITY</span><span>MADE FOR THE CURIOUS</span></div>
+    """,
+    unsafe_allow_html=True,
+)
