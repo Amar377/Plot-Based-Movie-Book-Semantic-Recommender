@@ -3,6 +3,9 @@
 import ast
 import html
 import os
+import sqlite3
+import uuid
+from datetime import datetime
 from pathlib import Path
 from textwrap import dedent
 
@@ -11,6 +14,84 @@ import streamlit as st
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+# SQLite database stored alongside app.py in the project folder.
+HISTORY_DB = ROOT / "plotfinder_history.db"
+
+
+def init_history_db() -> None:
+    """Create the search-history table if it does not already exist."""
+    with sqlite3.connect(HISTORY_DB, timeout=10) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS search_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                query TEXT NOT NULL,
+                category TEXT NOT NULL,
+                genre TEXT NOT NULL,
+                searched_at TEXT NOT NULL,
+                result_count INTEGER NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_search_history_session
+            ON search_history(session_id, id DESC)
+            """
+        )
+
+
+def save_search_history(
+    session_id: str,
+    query: str,
+    category: str,
+    genre: str,
+    result_count: int,
+) -> None:
+    """Persist one successful search for the current app session."""
+    searched_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    with sqlite3.connect(HISTORY_DB, timeout=10) as connection:
+        connection.execute(
+            """
+            INSERT INTO search_history
+                (session_id, query, category, genre, searched_at, result_count)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (session_id, query, category, genre, searched_at, int(result_count)),
+        )
+
+
+def get_search_history(session_id: str) -> pd.DataFrame:
+    """Return the current session's searches, newest first."""
+    with sqlite3.connect(HISTORY_DB, timeout=10) as connection:
+        return pd.read_sql_query(
+            """
+            SELECT
+                searched_at AS "Date & time",
+                category AS "Category",
+                query AS "Search description",
+                genre AS "Genre",
+                result_count AS "Results"
+            FROM search_history
+            WHERE session_id = ?
+            ORDER BY id DESC
+            LIMIT 100
+            """,
+            connection,
+            params=(session_id,),
+        )
+
+
+def clear_search_history(session_id: str) -> None:
+    """Delete only the current session's history rows."""
+    with sqlite3.connect(HISTORY_DB, timeout=10) as connection:
+        connection.execute(
+            "DELETE FROM search_history WHERE session_id = ?",
+            (session_id,),
+        )
 
 CUSTOM_CSS = r"""
 @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:wght@500;600;700&display=swap');
@@ -200,6 +281,13 @@ def load_genres(kind: str) -> list[str]:
     return sorted(found, key=str.casefold)
 
 
+@st.cache_data
+def load_catalog(kind: str) -> pd.DataFrame:
+    """Load the cleaned movie or book catalog."""
+    filename = "cleaned_movies.csv" if kind == "Films" else "cleaned_books.csv"
+    return pd.read_csv(ROOT / "datasets" / filename)
+
+
 def safe_text(value, fallback: str = "") -> str:
     """Convert a pandas cell into displayable text without leaking HTML."""
     if value is None:
@@ -295,6 +383,38 @@ def render_result(row: pd.Series, position: int, kind: str) -> None:
     ))
 
 
+def render_catalog_item(row: pd.Series, position: int, kind: str) -> None:
+    """Render a catalog item without implying a semantic similarity score."""
+    title = html.escape(safe_text(row.get("title"), "Untitled story"))
+    description = safe_text(row.get("description"), "No description available.")
+    description = html.escape(description[:260] + ("…" if len(description) > 260 else ""))
+    year_key = "release_year" if kind == "Films" else "publication_year"
+    year = safe_text(row.get(year_key), "Year unavailable")
+    if year.endswith(".0"):
+        year = year[:-2]
+    rating = safe_text(row.get("rating"), "Not rated")
+    author = safe_text(row.get("author")) if kind == "Books" else ""
+    if author.startswith("["):
+        author = ", ".join(list_value(author))
+    genres = list_value(row.get("genres"))
+    genre_text = " · ".join(genres[:4]) if genres else "Genre not listed"
+    metadata = [year, f"★ {rating}" if rating != "Not rated" else rating]
+    if author:
+        metadata.append(author)
+    st.markdown(
+        f"""
+        <div class="story-card" style="padding:1.1rem 1.2rem; min-height:230px;">
+          <div class="story-meta"><span>{kind.upper()}</span><span>{position:02d}</span></div>
+          <h3 style="margin:.75rem 0 .35rem; color:#26342c; font:600 1.22rem/1.2 'Playfair Display',Georgia,serif;">{title}</h3>
+          <div class="facts">{html.escape(' · '.join(metadata))}</div>
+          <p class="plot-copy" style="min-height:0;">{description}</p>
+          <div class="genre-row">{html.escape(genre_text)}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 st.markdown(f"<style>{CUSTOM_CSS}</style>", unsafe_allow_html=True)
 
 
@@ -326,101 +446,262 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-kind = st.segmented_control(
-    "Choose your story shelf",
-    options=["Films", "Books"],
-    default="Films",
-    key="content_kind",
-    label_visibility="collapsed",
-)
-kind = kind or "Films"
+# Each browser session gets a private history partition in the SQLite database.
+if "plotfinder_session_id" not in st.session_state:
+    st.session_state["plotfinder_session_id"] = str(uuid.uuid4())
 
-with st.form("recommendation_form", border=False):
-    query = st.text_area(
-        "Describe a plot, setting, or feeling",
-        placeholder="A stranded astronaut follows a voice through deep space, only to discover it knows her childhood…",
-        height=115,
-        key="story_query",
+try:
+    init_history_db()
+    history_db_error = None
+except sqlite3.Error as exc:
+    history_db_error = str(exc)
+    st.error(f"Search history database could not be initialized: {history_db_error}")
+
+discover_tab, explore_tab, history_tab = st.tabs(
+    ["Describe a plot", "Explore collection", "Search history"]
+)
+
+with discover_tab:
+    kind = st.segmented_control(
+        "Choose your story shelf",
+        options=["Films", "Books"],
+        default="Films",
+        key="content_kind",
         label_visibility="collapsed",
     )
-    filter_col, count_col, submit_col = st.columns([1.2, 1, 1.3], vertical_alignment="bottom")
-    with filter_col:
-        selected_genre = st.selectbox("GENRE", ["All genres"] + load_genres(kind))
-    with count_col:
-        result_count = st.slider("MATCHES", min_value=3, max_value=10, value=6)
-    with submit_col:
-        submitted = st.form_submit_button("Find my next story  →", type="primary", use_container_width=True)
+    kind = kind or "Films"
 
-st.markdown('<div class="helper-line">The more you tell us, the closer the match. A mood, a setting, a twist — it all helps.</div>', unsafe_allow_html=True)
+    with st.form("recommendation_form", border=False):
+        query = st.text_area(
+            "Describe a plot, setting, or feeling",
+            placeholder="A stranded astronaut follows a voice through deep space, only to discover it knows her childhood…",
+            height=115,
+            key="story_query",
+            label_visibility="collapsed",
+        )
+        filter_col, count_col, submit_col = st.columns([1.2, 1, 1.3], vertical_alignment="bottom")
+        with filter_col:
+            selected_genre = st.selectbox("GENRE", ["All genres"] + load_genres(kind))
+        with count_col:
+            result_count = st.slider("MATCHES", min_value=3, max_value=10, value=6)
+        with submit_col:
+            submitted = st.form_submit_button("Find my next story  →", type="primary", use_container_width=True)
 
-if submitted:
-    if not query.strip():
-        st.warning("Give us a plot or a feeling to search for.")
+    st.markdown('<div class="helper-line">The more you tell us, the closer the match. A mood, a setting, a twist — it all helps.</div>', unsafe_allow_html=True)
+
+    if submitted:
+        if not query.strip():
+            st.warning("Give us a plot or a feeling to search for.")
+        else:
+            try:
+                engine = load_engine()
+                is_film = kind == "Films"
+                recommend = engine.recommend_movies if is_film else engine.recommend_books
+                with st.spinner("Reading between the lines…"):
+                    matches = recommend(
+                        query.strip(),
+                        genre=None if selected_genre == "All genres" else selected_genre,
+                        top_k=result_count,
+                    )
+                st.session_state["plotfinder_results"] = matches
+                st.session_state["plotfinder_search"] = {
+                    "query": query.strip(),
+                    "kind": "film" if is_film else "book",
+                    "count": len(matches),
+                }
+
+                # Save successful searches in the SQLite database.
+                try:
+                    save_search_history(
+                        session_id=st.session_state["plotfinder_session_id"],
+                        query=query.strip(),
+                        category=kind,
+                        genre=selected_genre,
+                        result_count=len(matches),
+                    )
+                    st.session_state.pop("plotfinder_history_save_error", None)
+                except sqlite3.Error as db_exc:
+                    # Do not discard successful recommendations if history storage fails.
+                    st.session_state["plotfinder_history_save_error"] = str(db_exc)
+
+                st.session_state.pop("plotfinder_error", None)
+            except Exception as exc:
+                st.session_state["plotfinder_error"] = str(exc)
+                st.session_state.pop("plotfinder_results", None)
+
+    if st.session_state.get("plotfinder_error"):
+        st.error(f"The story search could not finish: {st.session_state['plotfinder_error']}")
+
+    search_info = st.session_state.get("plotfinder_search")
+    results = st.session_state.get("plotfinder_results")
+    if search_info and results is not None:
+        st.markdown(
+            f"""
+            <div class="results-banner">
+              <div><div class="section-kicker">A few stories from your universe</div>
+              <h2>{search_info['count']} {html.escape(search_info['kind'])}{'s' if search_info['kind'] == 'film' else 's'} to explore</h2></div>
+              <div class="query-chip">“{html.escape(search_info['query'])}”</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if results.empty:
+            st.markdown('<div class="empty-state">No close matches found in that genre. Try a broader description or another shelf.</div>', unsafe_allow_html=True)
+        else:
+            columns = st.columns(2, gap="large")
+            for position, (_, row) in enumerate(results.iterrows(), start=1):
+                with columns[(position - 1) % 2]:
+                    render_result(row, position, search_info["kind"])
     else:
-        try:
-            engine = load_engine()
-            is_film = kind == "Films"
-            recommend = engine.recommend_movies if is_film else engine.recommend_books
-            with st.spinner("Reading between the lines…"):
-                matches = recommend(
-                    query.strip(),
-                    genre=None if selected_genre == "All genres" else selected_genre,
-                    top_k=result_count,
-                )
-            st.session_state["plotfinder_results"] = matches
-            st.session_state["plotfinder_search"] = {
-                "query": query.strip(),
-                "kind": "film" if is_film else "book",
-                "count": len(matches),
-            }
-            st.session_state.pop("plotfinder_error", None)
-        except Exception as exc:
-            st.session_state["plotfinder_error"] = str(exc)
-            st.session_state.pop("plotfinder_results", None)
+        st.markdown(
+            """
+            <div class="section-head" style="margin-top:2.3rem">
+              <div><div class="section-kicker">A little inspiration</div><h2>Start with a feeling</h2></div>
+              <div class="section-aside">Pick a prompt to make it yours</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        prompts = [
+            "A brilliant heist crew pulls off one last impossible job",
+            "A quiet coming-of-age story in a rain-soaked seaside town",
+            "An enchanted kingdom where every spell costs a memory",
+        ]
+        prompt_cols = st.columns(3, gap="medium")
+        for index, (col, prompt) in enumerate(zip(prompt_cols, prompts), start=1):
+            with col:
+                st.markdown(f'<div class="prompt-card"><span class="prompt-label">PROMPT 0{index}</span>{html.escape(prompt)}</div>', unsafe_allow_html=True)
+                st.button("Use this spark  ↗", key=f"prompt_{index}", use_container_width=True, on_click=set_prompt, args=(prompt,))
 
-if st.session_state.get("plotfinder_error"):
-    st.error(f"The story search could not finish: {st.session_state['plotfinder_error']}")
-
-search_info = st.session_state.get("plotfinder_search")
-results = st.session_state.get("plotfinder_results")
-if search_info and results is not None:
-    st.markdown(
-        f"""
-        <div class="results-banner">
-          <div><div class="section-kicker">A few stories from your universe</div>
-          <h2>{search_info['count']} {html.escape(search_info['kind'])}{'s' if search_info['kind'] == 'film' else 's'} to explore</h2></div>
-          <div class="query-chip">“{html.escape(search_info['query'])}”</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-    if results.empty:
-        st.markdown('<div class="empty-state">No close matches found in that genre. Try a broader description or another shelf.</div>', unsafe_allow_html=True)
-    else:
-        columns = st.columns(2, gap="large")
-        for position, (_, row) in enumerate(results.iterrows(), start=1):
-            with columns[(position - 1) % 2]:
-                render_result(row, position, search_info["kind"])
-else:
+with explore_tab:
     st.markdown(
         """
-        <div class="section-head" style="margin-top:2.3rem">
-          <div><div class="section-kicker">A little inspiration</div><h2>Start with a feeling</h2></div>
-          <div class="section-aside">Pick a prompt to make it yours</div>
+        <div class="section-head" style="margin-top:1rem">
+          <div><div class="section-kicker">Browse the shelves</div><h2>Explore the collection</h2></div>
+          <div class="section-aside">Find a story without a plot prompt</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    prompts = [
-        "A brilliant heist crew pulls off one last impossible job",
-        "A quiet coming-of-age story in a rain-soaked seaside town",
-        "An enchanted kingdom where every spell costs a memory",
-    ]
-    prompt_cols = st.columns(3, gap="medium")
-    for index, (col, prompt) in enumerate(zip(prompt_cols, prompts), start=1):
-        with col:
-            st.markdown(f'<div class="prompt-card"><span class="prompt-label">PROMPT 0{index}</span>{html.escape(prompt)}</div>', unsafe_allow_html=True)
-            st.button("Use this spark  ↗", key=f"prompt_{index}", use_container_width=True, on_click=set_prompt, args=(prompt,))
+
+    catalog_kind = st.segmented_control(
+        "Choose catalog",
+        options=["Films", "Books"],
+        default="Films",
+        key="catalog_kind",
+        label_visibility="collapsed",
+    ) or "Films"
+
+    catalog = load_catalog(catalog_kind).copy()
+    year_key = "release_year" if catalog_kind == "Films" else "publication_year"
+    catalog["_year"] = pd.to_numeric(catalog[year_key], errors="coerce")
+    catalog["_rating"] = pd.to_numeric(catalog["rating"], errors="coerce")
+    catalog["_genres"] = catalog["genres"].apply(list_value)
+
+    title_col, genre_col, sort_col = st.columns([1.5, 1, 1])
+    with title_col:
+        title_query = st.text_input("SEARCH BY TITLE", placeholder="Enter a movie or book title…", key="catalog_title_query")
+    with genre_col:
+        genre_options = ["All genres"] + load_genres(catalog_kind)
+        catalog_genre = st.selectbox("GENRE", genre_options, key="catalog_genre_filter")
+    with sort_col:
+        rating_order = st.selectbox(
+            "RATING ORDER",
+            ["Highest rated first", "Lowest rated first"],
+            key="catalog_rating_order",
+        )
+
+    filtered = catalog.copy()
+    if title_query.strip():
+        filtered = filtered[filtered["title"].astype(str).str.contains(title_query.strip(), case=False, na=False)]
+    if catalog_genre != "All genres":
+        filtered = filtered[filtered["_genres"].apply(lambda values: catalog_genre in values)]
+
+    valid_years = catalog["_year"].dropna()
+    if not valid_years.empty:
+        min_year, max_year = int(valid_years.min()), int(valid_years.max())
+        if min_year < max_year:
+            year_range = st.slider(
+                "PUBLICATION / RELEASE YEAR",
+                min_value=min_year,
+                max_value=max_year,
+                value=(min_year, max_year),
+                key=f"catalog_year_range_{catalog_kind}",
+            )
+            filtered = filtered[filtered["_year"].between(year_range[0], year_range[1]) | filtered["_year"].isna()]
+        else:
+            st.caption(f"Available year: {min_year}")
+
+    ascending = rating_order == "Lowest rated first"
+    filtered = filtered.sort_values("_rating", ascending=ascending, na_position="last")
+
+    st.caption(f"Showing {len(filtered):,} {catalog_kind.lower()} in the collection after applying your filters.")
+    if filtered.empty:
+        st.markdown('<div class="empty-state">No titles match these filters. Try another title, genre, or year range.</div>', unsafe_allow_html=True)
+    else:
+        display_limit = 40
+        visible = filtered.head(display_limit)
+        catalog_columns = st.columns(2, gap="large")
+        for position, (_, row) in enumerate(visible.iterrows(), start=1):
+            with catalog_columns[(position - 1) % 2]:
+                render_catalog_item(row, position, catalog_kind)
+        if len(filtered) > display_limit:
+            st.info(f"Showing the first {display_limit} results. Narrow your filters to find a specific title.")
+
+with history_tab:
+    st.markdown(
+        """
+        <div class="section-head" style="margin-top:1rem">
+          <div><div class="section-kicker">Your recent discoveries</div><h2>Search history</h2></div>
+          <div class="section-aside">Stored in SQLite</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if st.session_state.get("plotfinder_history_save_error"):
+        st.warning(
+            "Your recommendations were generated, but this search could not be "
+            f"saved to the database: {st.session_state['plotfinder_history_save_error']}"
+        )
+
+    try:
+        history = get_search_history(st.session_state["plotfinder_session_id"])
+        if history.empty:
+            st.markdown(
+                '<div class="empty-state">No searches saved yet. Search for a film or book in the first tab, and it will appear here.</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            history_top_col, history_clear_col = st.columns([3, 1])
+            with history_top_col:
+                st.caption(
+                    f"{len(history)} saved search(es). The latest search appears first."
+                )
+            with history_clear_col:
+                if st.button(
+                    "Clear history",
+                    key="clear_plotfinder_history",
+                    use_container_width=True,
+                ):
+                    clear_search_history(st.session_state["plotfinder_session_id"])
+                    st.rerun()
+
+            history_display = history.copy()
+            history_display["Date & time"] = pd.to_datetime(
+                history_display["Date & time"], errors="coerce"
+            ).dt.strftime("%d %b %Y, %I:%M %p")
+            st.dataframe(
+                history_display,
+                use_container_width=True,
+                hide_index=True,
+            )
+            st.caption(
+                "These records are stored in plotfinder_history.db. "
+                "This view is private to the current browser session."
+            )
+    except (sqlite3.Error, KeyError) as exc:
+        st.error(f"Could not load search history from SQLite: {exc}")
 
 st.markdown(
     """

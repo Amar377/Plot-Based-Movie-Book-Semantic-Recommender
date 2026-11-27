@@ -1,3 +1,7 @@
 ﻿.venv/
 __pycache__/
 *.py[cod]
+# Local application database
+plotfinder_history.db
+*.sqlite
+*.sqlite3
