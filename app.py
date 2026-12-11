@@ -3,6 +3,7 @@
 import ast
 import html
 import os
+import re
 import sqlite3
 import uuid
 from datetime import datetime
@@ -11,6 +12,7 @@ from textwrap import dedent
 
 import pandas as pd
 import streamlit as st
+from spellchecker import SpellChecker
 
 
 ROOT = Path(__file__).resolve().parent
@@ -18,6 +20,35 @@ ROOT = Path(__file__).resolve().parent
 
 # SQLite database stored alongside app.py in the project folder.
 HISTORY_DB = ROOT / "plotfinder_history.db"
+SPELL_CHECKER = SpellChecker()
+MOOD_PROMPTS = {
+    "Happy": "An uplifting, joyful movie with humor, warmth, optimism, and a satisfying feel-good story.",
+    "Sad": "An emotional, moving drama about loss, longing, heartbreak, or bittersweet human connections.",
+    "Romantic": "A heartfelt love story focused on romance, attraction, relationships, and emotional connection.",
+    "Thrilling": "A tense, suspenseful movie with danger, twists, high stakes, and a gripping pace.",
+    "Motivational": "An inspiring story about courage, perseverance, overcoming obstacles, and achieving a meaningful goal.",
+    "Dark": "A dark, unsettling story with morally complex characters, bleak themes, or ominous atmosphere.",
+    "Relaxing": "A gentle, calming movie with a comforting atmosphere, unhurried pace, and low-stress story.",
+}
+
+
+def find_spelling_errors(query: str) -> list[tuple[str, str | None]]:
+    """Return likely misspellings, while leaving capitalized names alone."""
+    tokens = re.findall(r"\b[A-Za-z]+(?:'[A-Za-z]+)?\b", query)
+    errors: list[tuple[str, str | None]] = []
+    for position, token in enumerate(tokens):
+        word = token.lower()
+        if len(word) < 3:
+            continue
+        # Proper names and titles are common in story descriptions. Check the
+        # first word (often capitalized only because it starts the sentence),
+        # but avoid flagging capitalized words later in the query.
+        if position > 0 and token[0].isupper():
+            continue
+        if word not in SPELL_CHECKER:
+            correction = SPELL_CHECKER.correction(word)
+            errors.append((token, correction if correction != word else None))
+    return errors
 
 
 def init_history_db() -> None:
@@ -42,6 +73,43 @@ def init_history_db() -> None:
             ON search_history(session_id, id DESC)
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS movie_watchlist (
+                movie_key TEXT PRIMARY KEY,
+                movie_json TEXT NOT NULL,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_watched INTEGER NOT NULL DEFAULT 0,
+                saved_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def movie_key(row: pd.Series) -> str:
+    return str(row.get("tmdb_id") or row.get("movie_id") or row.get("title", ""))
+
+
+def save_watchlist_movie(row: pd.Series) -> None:
+    import json
+    key = movie_key(row)
+    with sqlite3.connect(HISTORY_DB, timeout=10) as connection:
+        connection.execute(
+            "INSERT OR IGNORE INTO movie_watchlist(movie_key, movie_json, saved_at) VALUES (?, ?, ?)",
+            (key, json.dumps(row.to_dict(), default=str), datetime.now().astimezone().isoformat(timespec="seconds")),
+        )
+
+
+def update_watchlist_flag(key: str, column: str, enabled: bool) -> None:
+    if column not in {"is_favorite", "is_watched"}:
+        raise ValueError("Unsupported watchlist flag")
+    with sqlite3.connect(HISTORY_DB, timeout=10) as connection:
+        connection.execute(f"UPDATE movie_watchlist SET {column} = ? WHERE movie_key = ?", (int(enabled), key))
+
+
+def get_watchlist() -> pd.DataFrame:
+    with sqlite3.connect(HISTORY_DB, timeout=10) as connection:
+        return pd.read_sql_query("SELECT * FROM movie_watchlist ORDER BY is_favorite DESC, saved_at DESC", connection)
 
 
 def save_search_history(
@@ -263,10 +331,17 @@ def load_engine():
     return recommender
 
 
+def movie_catalog_filename() -> str:
+    """Use the global catalog only when its matching global movie index exists."""
+    if (ROOT / "datasets/cleaned_global_movies.csv").exists() and (ROOT / "models/global_movie_index.faiss").exists():
+        return "cleaned_global_movies.csv"
+    return "cleaned_movies.csv"
+
+
 @st.cache_data
 def load_genres(kind: str) -> list[str]:
     """Read genre labels without loading the embedding model on page open."""
-    filename = "cleaned_movies.csv" if kind == "Films" else "cleaned_books.csv"
+    filename = movie_catalog_filename() if kind == "Films" else "cleaned_books.csv"
     frame = pd.read_csv(ROOT / "datasets" / filename, usecols=["genres"])
     found: set[str] = set()
     for value in frame["genres"].dropna():
@@ -284,7 +359,7 @@ def load_genres(kind: str) -> list[str]:
 @st.cache_data
 def load_catalog(kind: str) -> pd.DataFrame:
     """Load the cleaned movie or book catalog."""
-    filename = "cleaned_movies.csv" if kind == "Films" else "cleaned_books.csv"
+    filename = movie_catalog_filename() if kind == "Films" else "cleaned_books.csv"
     return pd.read_csv(ROOT / "datasets" / filename)
 
 
@@ -341,6 +416,13 @@ def render_result(row: pd.Series, position: int, kind: str) -> None:
         match_label, match_width = "A close match", "70%"
 
     meta = [part for part in (year, f"★ {rating}" if rating else "", author if kind == "book" else "") if part]
+    if kind == "film":
+        original_title = safe_text(row.get("original_title"))
+        original_language = safe_text(row.get("original_language"))
+        if original_title and original_title.casefold() != safe_text(row.get("title")).casefold():
+            meta.append(f"Original title: {original_title}")
+        if original_language:
+            meta.append(f"Original language: {original_language}")
     meta_html = "<span> · </span>".join(html.escape(part) for part in meta)
     genre_html = "".join(f'<span class="genre-chip">{html.escape(genre)}</span>' for genre in genres[:3])
     poster_genre = html.escape(genres[0] if genres else ("Novel" if kind == "book" else "Cinema"))
@@ -383,7 +465,7 @@ def render_result(row: pd.Series, position: int, kind: str) -> None:
     ))
 
 
-def render_catalog_item(row: pd.Series, position: int, kind: str) -> None:
+def render_catalog_item(row: pd.Series, position: int, kind: str, actions: bool = True) -> None:
     """Render a catalog item without implying a semantic similarity score."""
     title = html.escape(safe_text(row.get("title"), "Untitled story"))
     description = safe_text(row.get("description"), "No description available.")
@@ -399,6 +481,13 @@ def render_catalog_item(row: pd.Series, position: int, kind: str) -> None:
     genres = list_value(row.get("genres"))
     genre_text = " · ".join(genres[:4]) if genres else "Genre not listed"
     metadata = [year, f"★ {rating}" if rating != "Not rated" else rating]
+    if kind == "Films":
+        original_title = safe_text(row.get("original_title"))
+        original_language = safe_text(row.get("original_language"))
+        if original_title and original_title.casefold() != safe_text(row.get("title")).casefold():
+            metadata.append(f"Original title: {original_title}")
+        if original_language:
+            metadata.append(f"Original language: {original_language}")
     if author:
         metadata.append(author)
     st.markdown(
@@ -413,6 +502,27 @@ def render_catalog_item(row: pd.Series, position: int, kind: str) -> None:
         """,
         unsafe_allow_html=True,
     )
+    if kind == "Films" and actions:
+        action_col, similar_col = st.columns(2)
+        key = movie_key(row)
+        with action_col:
+            if st.button("＋ Add to watchlist", key=f"watch_{key}", use_container_width=True):
+                save_watchlist_movie(row)
+                st.toast("Saved to your watchlist")
+        with similar_col:
+            if st.button("More like this", key=f"similar_{key}", use_container_width=True):
+                try:
+                    engine = load_engine()
+                    genres = ", ".join(list_value(row.get("genres")))
+                    query = f"{row.get('title', '')}. {genres}. {row.get('description', '')}"
+                    results = engine.recommend_movies(query, top_k=8)
+                    identity = str(row.get("tmdb_id") or row.get("movie_id") or "")
+                    if identity and "tmdb_id" in results.columns:
+                        results = results[results["tmdb_id"].astype(str) != identity]
+                    st.session_state["similar_movie_results"] = results.head(6)
+                    st.session_state["similar_movie_title"] = safe_text(row.get("title"))
+                except Exception as exc:
+                    st.error(f"Could not find similar movies: {exc}")
 
 
 st.markdown(f"<style>{CUSTOM_CSS}</style>", unsafe_allow_html=True)
@@ -457,8 +567,8 @@ except sqlite3.Error as exc:
     history_db_error = str(exc)
     st.error(f"Search history database could not be initialized: {history_db_error}")
 
-discover_tab, explore_tab, history_tab = st.tabs(
-    ["Describe a plot", "Explore collection", "Search history"]
+discover_tab, explore_tab, watchlist_tab, history_tab = st.tabs(
+    ["Describe a plot", "Explore collection", "My watchlist", "Search history"]
 )
 
 with discover_tab:
@@ -479,6 +589,13 @@ with discover_tab:
             key="story_query",
             label_visibility="collapsed",
         )
+        selected_mood = "Any mood"
+        if kind == "Films":
+            selected_mood = st.selectbox(
+                "MOVIE MOOD",
+                ["Any mood"] + list(MOOD_PROMPTS),
+                key="movie_mood",
+            )
         filter_col, count_col, submit_col = st.columns([1.2, 1, 1.3], vertical_alignment="bottom")
         with filter_col:
             selected_genre = st.selectbox("GENRE", ["All genres"] + load_genres(kind))
@@ -490,22 +607,35 @@ with discover_tab:
     st.markdown('<div class="helper-line">The more you tell us, the closer the match. A mood, a setting, a twist — it all helps.</div>', unsafe_allow_html=True)
 
     if submitted:
-        if not query.strip():
+        search_query = query.strip()
+        if kind == "Films" and selected_mood != "Any mood":
+            search_query = f"{MOOD_PROMPTS[selected_mood]} {search_query}".strip()
+        if not search_query:
             st.warning("Give us a plot or a feeling to search for.")
         else:
             try:
+                spelling_errors = find_spelling_errors(query.strip()) if query.strip() else []
+                if spelling_errors:
+                    messages = [
+                        f"'{word}' (did you mean '{suggestion}'?)" if suggestion else f"'{word}'"
+                        for word, suggestion in spelling_errors
+                    ]
+                    raise ValueError(
+                        "Possible spelling mistake: " + ", ".join(messages) + ". Please correct it and try again."
+                    )
+
                 engine = load_engine()
                 is_film = kind == "Films"
                 recommend = engine.recommend_movies if is_film else engine.recommend_books
                 with st.spinner("Reading between the lines…"):
                     matches = recommend(
-                        query.strip(),
+                        search_query,
                         genre=None if selected_genre == "All genres" else selected_genre,
                         top_k=result_count,
                     )
                 st.session_state["plotfinder_results"] = matches
                 st.session_state["plotfinder_search"] = {
-                    "query": query.strip(),
+                    "query": f"{selected_mood} mood" + (f" · {query.strip()}" if query.strip() else "") if kind == "Films" and selected_mood != "Any mood" else search_query,
                     "kind": "film" if is_film else "book",
                     "count": len(matches),
                 }
@@ -526,11 +656,14 @@ with discover_tab:
 
                 st.session_state.pop("plotfinder_error", None)
             except Exception as exc:
-                st.session_state["plotfinder_error"] = str(exc)
+                error_message = str(exc)
+                if not error_message.startswith("Possible spelling mistake:"):
+                    error_message = f"The story search could not finish: {error_message}"
+                st.session_state["plotfinder_error"] = error_message
                 st.session_state.pop("plotfinder_results", None)
 
     if st.session_state.get("plotfinder_error"):
-        st.error(f"The story search could not finish: {st.session_state['plotfinder_error']}")
+        st.error(st.session_state["plotfinder_error"])
 
     search_info = st.session_state.get("plotfinder_search")
     results = st.session_state.get("plotfinder_results")
@@ -574,6 +707,15 @@ with discover_tab:
                 st.button("Use this spark  ↗", key=f"prompt_{index}", use_container_width=True, on_click=set_prompt, args=(prompt,))
 
 with explore_tab:
+    similar_results = st.session_state.get("similar_movie_results")
+    if similar_results is not None:
+        st.markdown(f"### More like {html.escape(st.session_state.get('similar_movie_title', 'this movie'))}")
+        if similar_results.empty:
+            st.info("No similar movies were found in this collection.")
+        else:
+            for position, (_, similar_row) in enumerate(similar_results.iterrows(), start=1):
+                render_result(similar_row, position, "film")
+
     st.markdown(
         """
         <div class="section-head" style="margin-top:1rem">
@@ -598,12 +740,20 @@ with explore_tab:
     catalog["_rating"] = pd.to_numeric(catalog["rating"], errors="coerce")
     catalog["_genres"] = catalog["genres"].apply(list_value)
 
-    title_col, genre_col, sort_col = st.columns([1.5, 1, 1])
+    if catalog_kind == "Films":
+        title_col, genre_col, language_col, sort_col = st.columns([1.4, 1, 1, 1])
+    else:
+        title_col, genre_col, sort_col = st.columns([1.5, 1, 1])
     with title_col:
         title_query = st.text_input("SEARCH BY TITLE", placeholder="Enter a movie or book title…", key="catalog_title_query")
     with genre_col:
         genre_options = ["All genres"] + load_genres(catalog_kind)
         catalog_genre = st.selectbox("GENRE", genre_options, key="catalog_genre_filter")
+    catalog_language = "All languages"
+    if catalog_kind == "Films":
+        with language_col:
+            languages = sorted(catalog["original_language"].dropna().astype(str).unique(), key=str.casefold) if "original_language" in catalog else []
+            catalog_language = st.selectbox("ORIGINAL LANGUAGE", ["All languages"] + languages, key="catalog_language_filter")
     with sort_col:
         rating_order = st.selectbox(
             "RATING ORDER",
@@ -613,9 +763,18 @@ with explore_tab:
 
     filtered = catalog.copy()
     if title_query.strip():
-        filtered = filtered[filtered["title"].astype(str).str.contains(title_query.strip(), case=False, na=False)]
+        title_matches = filtered["title"].astype(str).str.contains(
+            title_query.strip(), case=False, na=False, regex=False
+        )
+        if catalog_kind == "Films" and "original_title" in filtered.columns:
+            title_matches |= filtered["original_title"].astype(str).str.contains(
+                title_query.strip(), case=False, na=False, regex=False
+            )
+        filtered = filtered[title_matches]
     if catalog_genre != "All genres":
         filtered = filtered[filtered["_genres"].apply(lambda values: catalog_genre in values)]
+    if catalog_kind == "Films" and catalog_language != "All languages":
+        filtered = filtered[filtered["original_language"].astype(str) == catalog_language]
 
     valid_years = catalog["_year"].dropna()
     if not valid_years.empty:
@@ -635,6 +794,18 @@ with explore_tab:
     ascending = rating_order == "Lowest rated first"
     filtered = filtered.sort_values("_rating", ascending=ascending, na_position="last")
 
+    if catalog_kind == "Films":
+        if st.button("🎲 Surprise Me", type="primary", key="surprise_movie"):
+            if filtered.empty:
+                st.session_state.pop("surprise_movie_choice", None)
+                st.info("No movies match the selected preferences yet. Try changing a filter.")
+            else:
+                st.session_state["surprise_movie_choice"] = filtered.sample(n=1).iloc[0].to_dict()
+        surprise = st.session_state.get("surprise_movie_choice")
+        if surprise:
+            st.markdown("### Your surprise movie")
+            render_catalog_item(pd.Series(surprise), 1, "Films")
+
     st.caption(f"Showing {len(filtered):,} {catalog_kind.lower()} in the collection after applying your filters.")
     if filtered.empty:
         st.markdown('<div class="empty-state">No titles match these filters. Try another title, genre, or year range.</div>', unsafe_allow_html=True)
@@ -647,6 +818,25 @@ with explore_tab:
                 render_catalog_item(row, position, catalog_kind)
         if len(filtered) > display_limit:
             st.info(f"Showing the first {display_limit} results. Narrow your filters to find a specific title.")
+
+with watchlist_tab:
+    st.markdown("## My watchlist")
+    watchlist = get_watchlist()
+    if watchlist.empty:
+        st.info("Add films from Explore collection to save them here.")
+    else:
+        import json
+        for _, saved in watchlist.iterrows():
+            movie = pd.Series(json.loads(saved["movie_json"]))
+            movie_key_value = str(saved["movie_key"])
+            render_catalog_item(movie, 1, "Films", actions=False)
+            favorite_col, watched_col = st.columns(2)
+            with favorite_col:
+                favorite = st.checkbox("Favorite", value=bool(saved["is_favorite"]), key=f"fav_{movie_key_value}")
+                update_watchlist_flag(movie_key_value, "is_favorite", favorite)
+            with watched_col:
+                watched = st.checkbox("Watched", value=bool(saved["is_watched"]), key=f"watched_{movie_key_value}")
+                update_watchlist_flag(movie_key_value, "is_watched", watched)
 
 with history_tab:
     st.markdown(

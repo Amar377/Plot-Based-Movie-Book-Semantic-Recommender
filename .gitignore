@@ -5,3 +5,22 @@ __pycache__/
 plotfinder_history.db
 *.sqlite
 *.sqlite3
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Generated TMDB collection data and state (keep these local; they can be large)
+/datasets/tmdb_global_movies*.csv
+/datasets/tmdb_collection*/
+/datasets/tmdb_incremental_refresh/
+/datasets/cleaned_global_movies.csv
+/datasets/global_movie_quality_report.json
+/models/global_movie_*
+
+# Damaged local app database artifact
+/plotfinder_history_corrupted.db
